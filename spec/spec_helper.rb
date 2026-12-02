@@ -41,6 +41,11 @@ RSpec.configure do |config|
     stop_temporal_env
     reset_mirror!
   end
+  # Temporal's test server is downloaded on first use; a download that stalls fails the example instead of
+  # hanging the suite.
+  config.around(:example, :temporal) do |example|
+    Timeout.timeout(120) { example.run }
+  end
 
   # WmsClient::Config is global mutable state on the class object, so every
   # example starts from a known blank slate.

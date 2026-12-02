@@ -4,6 +4,7 @@ require 'logger'
 require 'stringio'
 require 'temporalio/testing'
 require 'temporalio/worker'
+require 'timeout'
 
 # WmsClient::Mirror keeps its settings and its Temporal client on the module. An example that needs Temporal gets a
 # time-skipping test server of its own (the SDK downloads it on first use), so the time one skips doesn't reach the

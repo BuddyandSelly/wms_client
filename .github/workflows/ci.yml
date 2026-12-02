@@ -17,6 +17,8 @@ jobs:
   specs:
     name: RSpec
     runs-on: ubuntu-latest
+    # The Mirror specs download Temporal's test server; a download that stalls ends here, not after six hours.
+    timeout-minutes: 15
 
     permissions:
       contents: read

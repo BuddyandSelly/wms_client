@@ -36,7 +36,7 @@ RSpec.describe WmsClient::Mirror::SequenceWorkflow, :temporal do
     stub_request(:put, url).to_return do |request|
       quantity = JSON.parse(request.body)['quantity']
       requests << { quantity:, key: request.headers['Idempotency-Key'], request_id: request.headers['X-Request-Id'],
-                    booked_at: request.headers['X-Booked-At'] }
+                    booked_at: request.headers['X-Booked-At'], source: request.headers['X-Mirror-Source'] }
       yield quantity, attempts[quantity] += 1
     end
   end
@@ -47,8 +47,14 @@ RSpec.describe WmsClient::Mirror::SequenceWorkflow, :temporal do
       WmsClient::Mirror.start(PlentyClient::Item::Variation::Stock, :update_corrections, 1, 5,
                               { 'quantity' => quantity })
     end
-    expect(ids.uniq).to eq(["#{task_queue}-variation-5"])
+    expect(ids.uniq).to eq(['wms-mirror-variation-5'])
     ids.first
+  end
+
+  # A correction of variation 5 as the phone app made it, through buddy-wms's intake.
+  def correct_from_the_phone(quantity, booked_at:)
+    WmsClient::Mirror.start_http('PUT', '/rest/items/1/variations/5/stock/correction', { 'quantity' => quantity },
+                                 source: 'bns-wms-app', booked_at:, key: "phone-#{quantity}")
   end
 
   def handle(id)
@@ -67,9 +73,25 @@ RSpec.describe WmsClient::Mirror::SequenceWorkflow, :temporal do
     expect(requests.map { |request| request[:quantity] }).to eq([7, 7, 0, 1])
     first, again, *others = requests
     expect(again).to eq(first)
-    expect(first).to include(key: first[:request_id], booked_at: time)
+    expect(first).to include(key: first[:request_id], booked_at: time, source: 'buddy')
     expect(others.map { |request| request[:key] }.uniq.size).to eq(2)
     expect(others.map { |request| request[:key] }).not_to include(first[:key])
+  end
+
+  it "keeps one order per variation across the apps' calls and the phone's raw ones" do
+    wms { |quantity, attempt| quantity == 2 && attempt == 1 ? shortage : ok }
+    with_mirror_worker(task_queue) do
+      ids = [correct_from_the_phone(2, booked_at: '2026-12-02T11:00:00Z'), correct(0),
+             correct_from_the_phone(1, booked_at: Time.utc(2026, 12, 2, 11, 1))]
+      expect(ids.uniq).to eq(['wms-mirror-variation-5'])
+      expect(skipping_time { handle(ids.first).result }).to eq([])
+    end
+
+    expect(requests.map { |request| request.values_at(:quantity, :source) })
+      .to eq([[2, 'bns-wms-app'], [2, 'bns-wms-app'], [0, 'buddy'], [1, 'bns-wms-app']])
+    expect(requests.values_at(0, 1, 3).map { |request| request.values_at(:key, :booked_at) })
+      .to eq([%w[phone-2 2026-12-02T11:00:00.000Z], %w[phone-2 2026-12-02T11:00:00.000Z],
+              %w[phone-1 2026-12-02T11:01:00.000Z]])
   end
 
   it 'shows the call it is on in its memo' do
@@ -78,7 +100,11 @@ RSpec.describe WmsClient::Mirror::SequenceWorkflow, :temporal do
       id = correct(1)
       skipping_time { handle(id).result }
       expect(handle(id).describe.memo).to eq('endpoint' => 'Item::Variation::Stock', 'method' => 'update_corrections',
-                                             'booked_at' => requests.first[:booked_at])
+                                             'source' => 'buddy', 'booked_at' => requests.first[:booked_at])
+      correct_from_the_phone(2, booked_at: '2026-12-02T11:00:00Z')
+      skipping_time { handle(id).result }
+      expect(handle(id).describe.memo).to eq('verb' => 'put', 'path' => '/items/1/variations/5/stock/correction',
+                                             'source' => 'bns-wms-app', 'booked_at' => '2026-12-02T11:00:00.000Z')
     end
   end
 

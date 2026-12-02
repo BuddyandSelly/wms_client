@@ -11,7 +11,7 @@ RSpec.describe WmsClient::Mirror::CallActivity do
   end
   let(:call) do
     { 'endpoint' => 'Item::Variation::Stock', 'method' => 'update_redistributions', 'args' => [1, 5, body],
-      'key' => 'key-1', 'booked_at' => '2026-12-02T11:00:00.000Z' }
+      'key' => 'key-1', 'booked_at' => '2026-12-02T11:00:00.000Z', 'source' => 'storage' }
   end
 
   # No retries inside the client: Temporal retries the activity.
@@ -30,10 +30,24 @@ RSpec.describe WmsClient::Mirror::CallActivity do
     environment.run(described_class, call)
   end
 
-  it 'makes the call with its key and the moment Plenty took it' do
+  it 'makes the call with its key, the moment Plenty took it and the app it came from' do
     stub = stub_request(:put, url)
            .with(body: body.to_json, headers: { 'Idempotency-Key' => 'key-1', 'X-Request-ID' => 'key-1',
-                                                'X-Booked-At' => '2026-12-02T11:00:00.000Z' })
+                                                'X-Booked-At' => '2026-12-02T11:00:00.000Z',
+                                                'X-Mirror-Source' => 'storage' })
+           .to_return(answer(200, { 'entries' => [] }))
+    expect(run).to be_nil
+    expect(stub).to have_been_requested
+  end
+
+  it "makes a raw call with its verb, path and body, through WmsClient's request layer" do
+    call.replace('verb' => 'put', 'path' => '/items/1/variations/5/stock/redistribute', 'body' => body,
+                 'key' => 'phone-key-1', 'booked_at' => '2026-12-02T10:59:00.000Z', 'source' => 'bns-wms-app')
+    stub = stub_request(:put, url)
+           .with(body: body.to_json,
+                 headers: { 'Authorization' => "Bearer #{ConfigHelpers::ACCESS_TOKEN}",
+                            'Idempotency-Key' => 'phone-key-1', 'X-Request-ID' => 'phone-key-1',
+                            'X-Booked-At' => '2026-12-02T10:59:00.000Z', 'X-Mirror-Source' => 'bns-wms-app' })
            .to_return(answer(200, { 'entries' => [] }))
     expect(run).to be_nil
     expect(stub).to have_been_requested

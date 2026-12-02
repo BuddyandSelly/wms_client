@@ -4,67 +4,47 @@ require 'securerandom'
 require 'time'
 require 'timeout'
 
-require 'temporalio/client'
-require 'temporalio/error'
-require 'temporalio/retry_policy'
-require 'temporalio/runtime'
-require 'temporalio/worker'
-require 'temporalio/workflow'
-
 module WmsClient
   # Sends each Plenty call to the WMS as well, through Temporal, so a call the WMS can't take now (it is down, or a
   # call that should come before this one hasn't arrived yet) is tried again until it can. See the README,
   # "Mirroring Plenty calls through Temporal".
   #
-  # The calls for one variation go through one workflow (SequenceWorkflow) and run strictly one after another, in
-  # the order the app made them: a correction sets an absolute quantity, so two that swap places leave the wrong one.
+  # The calls for one variation, from every app, go through one workflow (SequenceWorkflow) and run strictly one after
+  # another, in the order they were started: a correction sets an absolute quantity, so two that swap places leave the
+  # wrong one.
   #
-  # Needs the temporalio gem (Ruby >= 3.3), which the app adds itself.
+  # Needs the temporalio gem (Ruby >= 3.3), which the app adds itself, and loads it only when it needs it: configure
+  # and a disabled start load nothing of it, start loads its client, and only run_worker the worker and the workflow.
   module Mirror
-    # The ways a call can fail in the WMS, as Temporal records them: the type of each is its class name.
-    class Error < Temporalio::Error::ApplicationError
-      def initialize(message, non_retryable: false)
-        super(message, type: self.class.name, non_retryable:)
-      end
-    end
+    # Raised to on_error for a call start didn't hand to Temporal because Temporal failed moments ago.
+    class Unavailable < StandardError; end
 
-    # The WMS holds too little stock for the call, most likely because a call that came before it in Plenty (a
-    # booking-in before a move) hasn't arrived yet. Tried again until it has.
-    class StockTooSmall < Error; end
+    # The ways a call can fail in the WMS (Temporal application errors), and how calls are tried.
+    autoload :Error,            'wms_client/mirror/errors'
+    autoload :StockTooSmall,    'wms_client/mirror/errors'
+    autoload :Rejected,         'wms_client/mirror/errors'
+    autoload :Expired,          'wms_client/mirror/errors'
+    autoload :CALL_OPTIONS,     'wms_client/mirror/sequence_workflow'
+    autoload :REPORT_OPTIONS,   'wms_client/mirror/sequence_workflow'
+    autoload :SequenceWorkflow, 'wms_client/mirror/sequence_workflow'
+    autoload :CallActivity,     'wms_client/mirror/call_activity'
+    autoload :ReportActivity,   'wms_client/mirror/report_activity'
 
-    # The WMS refused the call for good (a validation error, a route it doesn't serve). Not tried again.
-    class Rejected < Error
-      def initialize(message)
-        super(message, non_retryable: true)
-      end
-    end
-
-    # The call kept failing until CALL_OPTIONS' schedule_to_close_timeout ran out. Only handed to on_error.
-    class Expired < Error; end
-
-    # How long, and how often, a call is tried.
-    CALL_OPTIONS = {
-      start_to_close_timeout: 60,
-      schedule_to_close_timeout: 3 * 24 * 60 * 60,
-      retry_policy: Temporalio::RetryPolicy.new(
-        initial_interval: 1, backoff_coefficient: 2.0, max_interval: 10 * 60,
-        non_retryable_error_types: [Rejected.name]
-      )
-    }.freeze
-
-    # Handing a failed call to on_error, in the worker.
-    REPORT_OPTIONS = {
-      start_to_close_timeout: 60,
-      retry_policy: Temporalio::RetryPolicy.new(max_attempts: 5)
-    }.freeze
+    # SequenceWorkflow's type: start names it, so an app that only starts never loads the workflow.
+    WORKFLOW = 'WmsMirrorSequence'.freeze
+    # One task queue and one sequence per variation for every app: environments are Temporal namespaces of their own.
+    TASK_QUEUE = 'wms-mirror'.freeze
+    SEQUENCE_PREFIX = 'wms-mirror'.freeze
 
     # A sequence completes when no call came for this long, and continues as new after this many calls, to keep its
     # history short.
     IDLE = 10 * 60
     CALLS_PER_RUN = 200
 
-    # The longest `start` waits for Temporal, since it runs inline in web requests and jobs.
+    # The longest start waits for Temporal, since it runs inline in web requests and jobs.
     START_TIMEOUT = 3
+    # How long start skips Temporal after it failed, so a request with several stock writes doesn't wait for each.
+    BREAKER_SECONDS = 30
 
     SHUTDOWN_SIGNALS = %w[SIGINT SIGTERM].freeze
     # The longest the worker waits between two tries to reach Temporal.
@@ -80,6 +60,13 @@ module WmsClient
     # "Quantity too small on warehouse location." (it holds less than the move takes).
     SHORTAGE = /quantity too small/i
 
+    # The writes start_http mirrors, and where a path names a variation.
+    VERBS = %w[post put patch delete].freeze
+    VARIATION_PATH = %r{/items/\d+/variations/(\d+)(?:/|\z)}
+
+    # What a sequence's memo shows of the call it is on.
+    MEMO_KEYS = %w[endpoint method verb path source booked_at].freeze
+
     ENABLED = %w[true 1 yes on].freeze
 
     CLIENT_LOCK = Mutex.new
@@ -89,18 +76,24 @@ module WmsClient
     INHERITED = [] # rubocop:disable Style/MutableConstant
 
     class << self
-      attr_reader :address, :namespace, :task_queue, :on_error
+      attr_reader :address, :namespace, :task_queue, :source, :on_error, :breaker_seconds
       attr_writer :logger
 
-      # Settings only: it never connects. `start` connects on first use, in each process.
-      def configure(enabled:, address:, namespace:, task_queue:, on_error: nil, logger: nil)
+      # Settings only: it loads nothing of Temporal and never connects. start connects on first use, in each process.
+      #
+      # source: the app's name ('buddy', 'storage', 'packing'), sent with each of its calls as X-Mirror-Source.
+      def configure(enabled:, address:, namespace:, source:, task_queue: TASK_QUEUE, on_error: nil, logger: nil,
+                    breaker_seconds: BREAKER_SECONDS)
         CLIENT_LOCK.synchronize do
           @enabled = ENABLED.include?(enabled.to_s.strip.downcase)
           @address = address
           @namespace = namespace
+          @source = source.to_s
           @task_queue = task_queue
           @on_error = on_error
           @logger = logger if logger
+          @breaker_seconds = breaker_seconds
+          @breaker_until = nil
           @client = nil
         end
       end
@@ -118,34 +111,45 @@ module WmsClient
       #   WmsClient::Mirror.start(PlentyClient::Item::Variation::Stock, :update_redistributions,
       #                           item_id, variation_id, body)
       #
-      # The calls of one variation run in the order they were started, in the workflow this returns the id of
-      # ("<task_queue>-variation-<id>"); `sequence:` names another one ("<task_queue>-<sequence>"). Pass the body as a
-      # Hash (a variable or in braces), as Plenty got it.
+      # The calls of one variation run in the order they were started, from whichever app, in the workflow this
+      # returns the id of ("wms-mirror-variation-<id>"); `sequence:` names another one ("wms-mirror-<sequence>").
+      # Pass the body as a Hash (a variable or in braces), as Plenty got it.
       #
-      # Returns nil when the mirror is disabled. Never raises: a call it can't hand to Temporal goes to on_error
-      # and the log.
+      # Returns nil when the mirror is disabled. Never raises: a call it can't hand to Temporal (also without the
+      # temporalio gem) goes to on_error and the log.
       def start(endpoint, method, *args, sequence: nil, **body)
         booked_at = Time.now.utc.iso8601(3)
         args << body unless body.empty?
         return unless enabled?
 
         call = call_for(endpoint, method, args, booked_at)
-        id = "#{task_queue}-#{sequence || sequence_for(call)}"
-        # The RPC's own timeout doesn't cover the connection the first call opens, which a host that drops packets
-        # holds for over a minute.
-        Timeout.timeout(START_TIMEOUT, Timeout::Error, "Temporal at #{address} didn't answer in #{START_TIMEOUT} s") do
-          signal_with_start(id, call)
-        end
-        id
-      rescue StandardError => e
-        failed(e, call || { 'endpoint' => endpoint.to_s, 'method' => method.to_s, 'args' => args,
+        queue(sequence || sequence_for(call), call)
+      rescue StandardError, LoadError => e
+        failed(e, call || { 'endpoint' => endpoint.to_s, 'method' => method.to_s, 'args' => args, 'source' => source,
                             'booked_at' => booked_at })
         nil
       end
 
-      # Runs the worker of the task queue until SIGINT or SIGTERM. Disabled, it only waits for them, so the worker's
-      # deployment can exist where Temporal doesn't (yet); while Temporal can't be reached, it keeps trying.
+      # Mirrors a raw call to Plenty's REST API, such as one the phone app made: its verb, its path (with or without
+      # the leading /rest) and its body, under its own key and the moment it was booked (a Time or an ISO 8601
+      # string). It shares start's sequences, so both kinds keep one order per variation. Returns and fails like start.
+      def start_http(verb, path, body, source:, booked_at:, key:)
+        return unless enabled?
+
+        call = http_call(verb, path, body, source:, booked_at:, key:)
+        queue(sequence_for(call), call)
+      rescue StandardError, LoadError => e
+        failed(e, call || { 'verb' => verb.to_s, 'path' => path.to_s, 'body' => body, 'source' => source.to_s,
+                            'booked_at' => booked_at.to_s, 'key' => key.to_s })
+        nil
+      end
+
+      # Runs the worker of the task queue until SIGINT or SIGTERM (only buddy-wms runs it). Disabled, it only waits
+      # for them, so the worker's deployment can exist where Temporal doesn't (yet); while Temporal can't be reached,
+      # it keeps trying.
       def run_worker
+        require 'temporalio/client'
+        require 'temporalio/worker'
         stop = Queue.new
         traps = SHUTDOWN_SIGNALS.to_h { |signal| [signal, Signal.trap(signal) { stop << signal }] }
         worker_client = enabled? ? connect(stop) : idle(stop)
@@ -172,6 +176,13 @@ module WmsClient
         raise ArgumentError, "WmsClient::#{name}.#{method} is no call to the WMS" unless route
 
         endpoint
+      end
+
+      # Makes a call to the WMS (in CallActivity, inside its headers).
+      def perform(call)
+        return http.request(call['verb'], call['path'], call['body']) if call.key?('path')
+
+        resolve(call['endpoint'], call['method']).public_send(call['method'], *call['args'])
       end
 
       # What the activity raises for an error the WMS answered with.
@@ -207,23 +218,59 @@ module WmsClient
         logger.error("WMS mirror: on_error raised #{e.class}: #{e.message}")
       end
 
-      # What the Temporal UI shows of a call.
+      # What the Temporal UI shows of a call (in its sequence's memo).
       def summary(call)
-        call.slice('endpoint', 'method', 'booked_at')
+        call.slice(*MEMO_KEYS)
       end
 
       def describe(call)
-        "#{call['endpoint']}.#{call['method']} (booked at #{call['booked_at']})"
+        what = if call.key?('path')
+                 "#{call['verb'].to_s.upcase} #{call['path']}"
+               else
+                 "#{call['endpoint']}.#{call['method']}"
+               end
+        "#{what} from #{call['source']} (booked at #{call['booked_at']})"
       end
 
       private
 
+      # Hands the call to its sequence and returns the sequence's workflow id; while Temporal failed less than
+      # breaker_seconds ago, raises Unavailable instead of trying it.
+      def queue(sequence, call)
+        if breaker_open?
+          raise Unavailable, "Temporal at #{address} failed less than #{breaker_seconds} s ago (#{@breaker_cause})"
+        end
+
+        id = "#{SEQUENCE_PREFIX}-#{sequence}"
+        # The RPC's own timeout doesn't cover the connection the first call opens, which a host that drops packets
+        # holds for over a minute.
+        Timeout.timeout(START_TIMEOUT, Timeout::Error, "Temporal at #{address} didn't answer in #{START_TIMEOUT} s") do
+          signal_with_start(id, call)
+        end
+        id
+      rescue Unavailable
+        raise
+      rescue StandardError, LoadError => e
+        @breaker_until = monotonic_now + breaker_seconds
+        @breaker_cause = "#{e.class}: #{e.message}"
+        raise
+      end
+
+      def breaker_open?
+        @breaker_until && monotonic_now < @breaker_until
+      end
+
+      def monotonic_now
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
       # Queues the call in its sequence, starting the sequence's workflow if none runs.
       def signal_with_start(id, call)
-        client.signal_with_start_workflow(
+        temporal = client
+        temporal.signal_with_start_workflow(
           'enqueue', call,
           start_workflow_operation: Temporalio::Client::WithStartWorkflowOperation.new(
-            SequenceWorkflow,
+            WORKFLOW,
             id:, task_queue:, memo: summary(call),
             id_conflict_policy: Temporalio::WorkflowIDConflictPolicy::USE_EXISTING
           ),
@@ -237,26 +284,51 @@ module WmsClient
         # As the app's JSON (ActiveSupport's as_json in a Rails app) sends it to Plenty: a BigDecimal is "12.5", not
         # Temporal's 0.125e2 or a float, and a symbol key a string.
         { 'endpoint' => name, 'method' => method.to_s, 'args' => JSON.parse(args.to_json),
-          'key' => SecureRandom.uuid, 'booked_at' => booked_at }
+          'key' => SecureRandom.uuid, 'booked_at' => booked_at, 'source' => source }
       end
 
-      # The variation a call books: the path's for Item::Variation::Stock, else the variationId of the body or of
-      # its entries (incomingItems, corrections, redistributions). Calls of several or of none share "misc".
+      def http_call(verb, path, body, source:, booked_at:, key:)
+        verb = verb.to_s.downcase
+        raise ArgumentError, "#{verb.upcase} is no write to mirror" unless VERBS.include?(verb)
+        raise ArgumentError, 'A mirrored call needs a key' if key.to_s.empty?
+
+        booked_at = Time.iso8601(booked_at) if booked_at.is_a?(String)
+        { 'verb' => verb, 'path' => "/#{path.to_s.delete_prefix('/').delete_prefix('rest/')}",
+          'body' => JSON.parse(body.to_json), 'key' => key.to_s, 'booked_at' => booked_at.getutc.iso8601(3),
+          'source' => source.to_s }
+      end
+
+      # The variation a call books: the one its path names, else the variationId of its body or of the body's entries
+      # (incomingItems, corrections, redistributions). Calls of several or of none share "misc".
       def sequence_for(call)
-        args = call['args']
-        ids = if call['endpoint'] == 'Item::Variation::Stock'
-                [args[1]]
-              else
-                args.grep(Hash).flat_map { |body| [body, *body.values.grep(Array).flatten.grep(Hash)] }
-                    .map { |entry| entry['variationId'] }
-              end
+        ids = [path_variation(call)].compact
+        ids = entries(call).map { |entry| entry['variationId'] } if ids.empty?
         ids = ids.compact.map(&:to_s).uniq
         ids.one? ? "variation-#{ids.first}" : 'misc'
       end
 
-      # Temporal's client for `start`, made on first use in each process: Puma forks its workers after boot, and a
+      # Item::Variation::Stock's second argument, or the variation of a raw call's /items/<id>/variations/<id>/....
+      def path_variation(call)
+        return call['args'][1] if call['endpoint'] == 'Item::Variation::Stock'
+
+        call['path'].to_s[VARIATION_PATH, 1]
+      end
+
+      # The bodies of a call and the entries of their lists.
+      def entries(call)
+        bodies = (call.key?('path') ? [call['body']] : call['args']).flatten.grep(Hash)
+        bodies.flat_map { |body| [body, *body.values.grep(Array).flatten.grep(Hash)] }
+      end
+
+      # WmsClient's request layer for a raw call: a nameless module, so it is no endpoint of the gem.
+      def http
+        @http ||= Module.new { include WmsClient::Request }
+      end
+
+      # Temporal's client for start, made on first use in each process: Puma forks its workers after boot, and a
       # Temporal runtime doesn't survive a fork.
       def client
+        require 'temporalio/client'
         CLIENT_LOCK.synchronize do
           unless @client && @client_pid == Process.pid
             INHERITED << @client if @client
@@ -304,7 +376,3 @@ module WmsClient
     end
   end
 end
-
-require 'wms_client/mirror/call_activity'
-require 'wms_client/mirror/report_activity'
-require 'wms_client/mirror/sequence_workflow'

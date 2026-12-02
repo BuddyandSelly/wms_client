@@ -1,12 +1,30 @@
+require 'temporalio/retry_policy'
 require 'temporalio/workflow'
 
 module WmsClient
   module Mirror
-    # The calls of one variation (or of the "misc" sequence), strictly one after another, in the order `start` sent
-    # them. A call that fails for good (Rejected, or Expired after three days) goes to on_error and failed_calls,
-    # and the next one runs. Completes when no call came for IDLE, and continues as new after CALLS_PER_RUN.
+    # How long, and how often, a call is tried.
+    CALL_OPTIONS = {
+      start_to_close_timeout: 60,
+      schedule_to_close_timeout: 3 * 24 * 60 * 60,
+      retry_policy: Temporalio::RetryPolicy.new(
+        initial_interval: 1, backoff_coefficient: 2.0, max_interval: 10 * 60,
+        non_retryable_error_types: [Rejected.name]
+      )
+    }.freeze
+
+    # Handing a failed call to on_error, in the worker.
+    REPORT_OPTIONS = {
+      start_to_close_timeout: 60,
+      retry_policy: Temporalio::RetryPolicy.new(max_attempts: 5)
+    }.freeze
+
+    # The calls of one variation (or of the "misc" sequence), from every app, strictly one after another, in the order
+    # they were started. A call that fails for good (Rejected, or Expired after three days) goes to on_error and
+    # failed_calls, and the next one runs. Completes when no call came for IDLE, and continues as new after
+    # CALLS_PER_RUN.
     class SequenceWorkflow < Temporalio::Workflow::Definition
-      workflow_name 'WmsMirrorSequence'
+      workflow_name WORKFLOW
 
       # state: what the previous run handed on (continue as new): the calls still queued and the failed ones.
       workflow_init
@@ -50,7 +68,8 @@ module WmsClient
       end
 
       def run(call)
-        Temporalio::Workflow.upsert_memo(Mirror.summary(call))
+        # The call it is on: the keys this call lacks go (nil removes them).
+        Temporalio::Workflow.upsert_memo(MEMO_KEYS.to_h { |key| [key, call[key]] })
         Temporalio::Workflow.execute_activity(CallActivity, call, summary: Mirror.describe(call), **CALL_OPTIONS)
       rescue Temporalio::Error::ActivityError => e
         # A canceled sequence stops.

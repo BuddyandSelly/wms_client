@@ -3,6 +3,7 @@
 require 'logger'
 require 'stringio'
 require 'temporalio/testing'
+require 'temporalio/worker'
 
 # WmsClient::Mirror keeps its settings and its Temporal client on the module. An example that needs Temporal gets a
 # time-skipping test server of its own (the SDK downloads it on first use), so the time one skips doesn't reach the
@@ -21,17 +22,17 @@ module TemporalHelpers
     @mirror_log ||= StringIO.new
   end
 
-  # Mirror settings for a task queue of the example's own; `start` reaches the test server.
-  def configure_mirror(task_queue: "wms-mirror-#{SecureRandom.hex(4)}", **settings)
+  # Mirror settings with which start reaches the example's test server.
+  def configure_mirror(task_queue: WmsClient::Mirror::TASK_QUEUE, source: 'buddy', **settings)
     WmsClient::Mirror.configure(enabled: true, address: 'temporal.test:7233', namespace: temporal_env.client.namespace,
-                                task_queue:, logger: Logger.new(mirror_log), **settings)
+                                source:, task_queue:, logger: Logger.new(mirror_log), **settings)
     allow(Temporalio::Runtime).to receive(:new).and_return(Temporalio::Runtime.default)
     allow(Temporalio::Client).to receive(:connect).and_return(temporal_env.client)
     task_queue
   end
 
   def reset_mirror!
-    WmsClient::Mirror.configure(enabled: false, address: nil, namespace: nil, task_queue: nil)
+    WmsClient::Mirror.configure(enabled: false, address: nil, namespace: nil, source: nil)
     WmsClient::Mirror.logger = nil
     # The runtime lasts as long as the process otherwise.
     WmsClient::Mirror.instance_variable_set(:@runtime, nil)

@@ -32,6 +32,8 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'json', '>= 2.0'
   spec.add_dependency 'typhoeus', '>= 1.4'
 
+  # The apps send their bodies with ActiveSupport's JSON, which the Mirror specs check its arguments against.
+  spec.add_development_dependency 'activesupport', '>= 7.0'
   spec.add_development_dependency 'bundler', '>= 2.4'
   spec.add_development_dependency 'guard-rspec', '~> 4.7'
   spec.add_development_dependency 'pry', '~> 0.15'

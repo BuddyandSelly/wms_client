@@ -36,6 +36,11 @@ RSpec.configure do |config|
   config.order = :random
 
   config.include ConfigHelpers
+  config.include TemporalHelpers, :temporal
+  config.after(:example, :temporal) do
+    stop_temporal_env
+    reset_mirror!
+  end
 
   # WmsClient::Config is global mutable state on the class object, so every
   # example starts from a known blank slate.

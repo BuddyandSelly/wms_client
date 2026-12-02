@@ -34,6 +34,8 @@ module WmsClient
   autoload :Constants,    'wms_client/constants'
   autoload :Endpoint,     'wms_client/endpoint'
   autoload :Request,      'wms_client/request'
+  # Needs the temporalio gem, which only an app that mirrors adds (see the README).
+  autoload :Mirror,       'wms_client/mirror'
 
   autoload :Account,        'wms_client/account'
   autoload :Accounting,     'wms_client/accounting'

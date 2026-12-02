@@ -69,6 +69,9 @@ module WmsClient
     SHUTDOWN_SIGNALS = %w[SIGINT SIGTERM].freeze
     # The longest the worker waits between two tries to reach Temporal.
     MAX_CONNECT_DELAY = 60
+    # How often the disabled worker wakes up while it waits for a shutdown signal: a thread that waits for good, with
+    # no other thread alive, is a deadlock to Ruby (a trap handler is no thread), and the process aborts.
+    IDLE_WAKE_UP = 60
 
     # The answers of the WMS (and Plenty) that a later attempt can get past; any other 4xx refuses the call for good.
     RETRYABLE_STATUSES = [401, 408, 429].freeze
@@ -80,9 +83,10 @@ module WmsClient
     ENABLED = %w[true 1 yes on].freeze
 
     CLIENT_LOCK = Mutex.new
-    # Clients a forked process inherited: kept, so the garbage collector never tears down a Temporal runtime whose
-    # threads only exist in the parent.
-    INHERITED_CLIENTS = [] # rubocop:disable Style/MutableConstant
+    RUNTIME_LOCK = Mutex.new
+    # The client and runtime a forked process inherited: kept, so the garbage collector never tears down a Temporal
+    # runtime whose threads only exist in the parent.
+    INHERITED = [] # rubocop:disable Style/MutableConstant
 
     class << self
       attr_reader :address, :namespace, :task_queue, :on_error
@@ -182,14 +186,15 @@ module WmsClient
         Rejected.new(error.message)
       end
 
-      # A failed call, as SequenceWorkflow keeps it, from the activity error that ended it.
+      # A failed call, as SequenceWorkflow keeps it, from the activity error that ended it: Rejected, or Expired when
+      # schedule_to_close_timeout ran out (the error's cause is then the last attempt's error, or a timeout).
       def failure(call, error, failed_at)
         cause = error.cause
-        error = if cause.is_a?(Temporalio::Error::ApplicationError)
-                  { 'type' => cause.type, 'message' => cause.message }
+        error = if cause.is_a?(Temporalio::Error::ApplicationError) && cause.type == Rejected.name
+                  { 'type' => Rejected.name, 'message' => cause.message }
                 else
-                  # Tried until schedule_to_close_timeout: the timeout's cause is the last attempt's error.
-                  { 'type' => Expired.name, 'message' => [cause, cause.cause].compact.map(&:message).join(': ') }
+                  days = CALL_OPTIONS[:schedule_to_close_timeout] / 86_400
+                  { 'type' => Expired.name, 'message' => "Still failing after #{days} days: #{cause.message}" }
                 end
         { 'call' => call, 'error' => error, 'failed_at' => failed_at }
       end
@@ -254,10 +259,10 @@ module WmsClient
       def client
         CLIENT_LOCK.synchronize do
           unless @client && @client_pid == Process.pid
-            INHERITED_CLIENTS << @client if @client
+            INHERITED << @client if @client
             @client = Temporalio::Client.connect(
               address, namespace,
-              lazy_connect: true, logger:, runtime: Temporalio::Runtime.new,
+              lazy_connect: true, logger:, runtime:,
               rpc_retry: Temporalio::Client::Connection::RPCRetryOptions.new(max_elapsed_time: START_TIMEOUT)
             )
             @client_pid = Process.pid
@@ -266,9 +271,21 @@ module WmsClient
         end
       end
 
+      # Temporal's runtime (its threads, which live as long as the process) for this process.
+      def runtime
+        RUNTIME_LOCK.synchronize do
+          unless @runtime && @runtime_pid == Process.pid
+            INHERITED << @runtime if @runtime
+            @runtime = Temporalio::Runtime.new
+            @runtime_pid = Process.pid
+          end
+          @runtime
+        end
+      end
+
       def idle(stop)
         logger.info('WMS mirror disabled')
-        stop.pop
+        loop { break if stop.pop(timeout: IDLE_WAKE_UP) }
         nil
       end
 
@@ -276,7 +293,7 @@ module WmsClient
       def connect(stop)
         delay = 1
         loop do
-          return Temporalio::Client.connect(address, namespace, logger:, runtime: Temporalio::Runtime.new)
+          return Temporalio::Client.connect(address, namespace, logger:, runtime:)
         rescue StandardError => e
           logger.warn("WMS mirror: Temporal at #{address} can't be reached (#{e.message}), next try in #{delay} s")
           return if stop.pop(timeout: delay)

@@ -10,7 +10,7 @@ module WmsClient
   class ResponseError < ConnectionError; end
   class NotFound < ResponseError; end
 
-  # The one addition to plenty_client's interface: headers sent with every request made inside
+  # An addition to plenty_client's interface: headers sent with every request made inside
   # the block, e.g. an Idempotency-Key, so a call retried from a job books once in the WMS:
   #
   #   WmsClient.with_headers('Idempotency-Key' => "buddy-transfer-#{id}") do

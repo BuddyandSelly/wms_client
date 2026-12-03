@@ -10,7 +10,8 @@ Gem::Specification.new do |spec|
   spec.authors       = ['Buddy and Selly']
 
   spec.summary       = "Ruby client for the Buddy WMS REST API, with plenty_client's interface."
-  spec.description   = "The Buddy WMS answers the Plentymarkets REST API the same way, so this gem is plenty_client under the WmsClient namespace. It lets an app talk to Plenty and to the WMS side by side."
+  spec.description   = 'The Buddy WMS answers the Plentymarkets REST API the same way, so this gem is plenty_client ' \
+                       'under the WmsClient namespace. It lets an app talk to Plenty and to the WMS side by side.'
   spec.homepage      = 'https://github.com/BuddyandSelly/wms_client'
   spec.license       = 'MIT'
 
@@ -31,6 +32,8 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'json', '>= 2.0'
   spec.add_dependency 'typhoeus', '>= 1.4'
 
+  # The apps send their bodies with ActiveSupport's JSON, which the Mirror specs check its arguments against.
+  spec.add_development_dependency 'activesupport', '>= 7.0'
   spec.add_development_dependency 'bundler', '>= 2.4'
   spec.add_development_dependency 'guard-rspec', '~> 4.7'
   spec.add_development_dependency 'pry', '~> 0.15'
@@ -38,5 +41,8 @@ Gem::Specification.new do |spec|
   spec.add_development_dependency 'rspec', '~> 3.13'
   spec.add_development_dependency 'rubocop', '~> 1.90'
   spec.add_development_dependency 'simplecov', '~> 1.1'
+  # WmsClient::Mirror runs on Temporal. It is no runtime dependency: an app that mirrors adds
+  # `gem 'temporalio'` itself (Ruby >= 3.3), and the rest of the gem works without it.
+  spec.add_development_dependency 'temporalio', '~> 1.12'
   spec.add_development_dependency 'webmock', '~> 3.26'
 end

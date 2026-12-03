@@ -44,5 +44,5 @@ Gem::Specification.new do |spec|
   # WmsClient::Mirror runs on Temporal. It is no runtime dependency: an app that mirrors adds
   # `gem 'temporalio'` itself (Ruby >= 3.3), and the rest of the gem works without it.
   spec.add_development_dependency 'temporalio', '~> 1.12'
-  spec.add_development_dependency 'webmock', '~> 3.26'
+  spec.add_development_dependency 'webmock', '~> 4.0'
 end

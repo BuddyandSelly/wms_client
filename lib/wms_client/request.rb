@@ -127,6 +127,7 @@ module WmsClient
           adapter.headers['Authorization'] = "Bearer #{WmsClient::Config.access_token}"
         end
         adapter.headers['Accept'] = 'application/x.plentymarkets.v1+json'
+        WmsClient.extra_headers.each { |name, value| adapter.headers[name] = value }
         adapter
       end
 

@@ -11,6 +11,19 @@ the same time needs this separate namespace.
 The one difference: plenty_client builds the base URL as `scheme://host/rest` and drops the
 port. `WmsClient` keeps a non-default port, so `http://localhost:3040` works in development.
 
+## The one addition: `WmsClient.with_headers`
+
+While Plenty is still the truth, apps send each Plenty call to the WMS as well, often from a background job
+that retries. Give every such call a key that stays the same across retries, and the WMS books it once:
+
+```ruby
+WmsClient.with_headers('Idempotency-Key' => "buddy-transfer-#{transfer.id}") do
+  WmsClient::Item::Variation::Stock.update_redistributions(item_id, variation_id, body)
+end
+```
+
+The headers apply to every request made inside the block, on the current thread only.
+
 ## Installation
 
 ```ruby
